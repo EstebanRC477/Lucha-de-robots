@@ -1,0 +1,388 @@
+/*
+================================================================================
+               ROBOT DE SUMO / CUÑA OFENSIVA - TELEMETRÍA Y CONTROL
+================================================================================
+ Archivo:         SumoBot_Ofensivo_Telemetria.ino
+ Descripción:     Código maestro con evasión de borde prioritaria,
+                  búsqueda ToF (VL53L1X), ataque dinámico/TURBO y 
+                  monitoreo de sensores + batería por consola Serie.
+ Microcontrolador: Arduino UNO / Nano
+ Driver Motores:  TB6612FNG
+================================================================================
+*/
+
+#include <Wire.h>
+#include <VL53L1X.h>
+
+// =============================================================================
+// 1. DEFINICIÓN DE PINES
+// =============================================================================
+
+// Driver TB6612FNG - Motor Izquierdo
+#define AIN1 4
+#define AIN2 5
+#define PWMA 6
+
+// Driver TB6612FNG - Motor Derecho
+#define BIN1 7
+#define BIN2 8
+#define PWMB 9
+
+// Driver Control
+#define STBY 10
+
+// Sensores TCRT5000 (Borde / Línea Blanca)
+#define BORDE_FRONTAL_IZQ 2
+#define BORDE_FRONTAL_DER 3
+#define BORDE_LATERAL_IZQ 11
+#define BORDE_LATERAL_DER 12
+
+// Control I2C para Sensores ToF (XSHUT)
+#define XSHUT_FRONTAL A0
+#define XSHUT_IZQ     A1
+#define XSHUT_DER     A2
+
+// Entrada Analógica para Medir Voltaje de Batería (Divisor de Voltaje)
+#define PIN_BATERIA   A3
+
+// =============================================================================
+// 2. CONFIGURACIÓN Y CONSTANTES
+// =============================================================================
+
+// Lógica de sensores de borde (LOW = Blanco detectado)
+#define BLANCO LOW
+
+// Umbrales de Distancia ToF (en milímetros)
+const int DISTANCIA_TURBO   = 180;  // Ataque a máxima potencia
+const int DISTANCIA_ATAQUE  = 500;  // Detección frontal
+const int DISTANCIA_LATERAL = 600;  // Detección en flancos
+
+// Modulaciones de Velocidad PWM (0 a 255)
+const int VELOCIDAD_BUSQUEDA = 120; // Giro de escaneo
+const int VELOCIDAD_GIRO     = 150; // Orientación
+const int VELOCIDAD_ESCAPE   = 180; // Evasión de borde
+const int VELOCIDAD_ATAQUE   = 220; // Empuje nominal
+const int VELOCIDAD_TURBO    = 255; // Empuje total
+
+// Factor de cálculo para Divisor de Voltaje de Batería (R1 = 10k, R2 = 10k)
+// (5.0 / 1023.0) convierte ADC a voltios. Multiplicado por 2 por el divisor.
+const float FACTOR_VOLTAJE = 2.0 * (5.0 / 1023.0); 
+
+// Control de frecuencia para Telemetría (evita retrasar el bucle principal)
+unsigned long ultimoEnvioTelemetria = 0;
+const int INTERVALO_TELEMETRIA = 200; // Envió cada 200 ms (5 veces por segundo)
+
+// Instancias de los sensores ToF
+VL53L1X tofFrontal;
+VL53L1X tofIzquierdo;
+VL53L1X tofDerecho;
+
+// Variables globales para monitoreo
+int dFrontal = 0, dIzq = 0, dDer = 0;
+bool fIzq = false, fDer = false, lIzq = false, lDer = false;
+float voltajeBateria = 0.0;
+
+// Prototipos de funciones
+void iniciarSensoresToF();
+void leerSensores();
+void enviarTelemetria();
+void rutinaAtaque();
+void perderObjetivo();
+void escapeFrontal();
+void escapeFrontalIzquierdo();
+void escapeFrontalDerecho();
+void avanzar(int vel);
+void retroceder(int vel);
+void girarIzquierda(int vel);
+void girarDerecha(int vel);
+void detener();
+void motorIzquierdo(int vel);
+void motorDerecho(int vel);
+
+// =============================================================================
+// 3. CONFIGURACIÓN INICIAL (SETUP)
+// =============================================================================
+void setup() {
+  // Inicialización de Consola Serie a 115200 Baudios
+  Serial.begin(115200);
+  Serial.println(F("===================================="));
+  Serial.println(F("   INICIALIZANDO ROBOT DE SUMO      "));
+  Serial.println(F("===================================="));
+
+  Wire.begin();
+
+  // Pines de salida para TB6612FNG
+  pinMode(AIN1, OUTPUT);
+  pinMode(AIN2, OUTPUT);
+  pinMode(PWMA, OUTPUT);
+  pinMode(BIN1, OUTPUT);
+  pinMode(BIN2, OUTPUT);
+  pinMode(PWMB, OUTPUT);
+  pinMode(STBY, OUTPUT);
+
+  digitalWrite(STBY, HIGH); // Activar driver
+
+  // Entradas de Sensores
+  pinMode(BORDE_FRONTAL_IZQ, INPUT);
+  pinMode(BORDE_FRONTAL_DER, INPUT);
+  pinMode(BORDE_LATERAL_IZQ, INPUT);
+  pinMode(BORDE_LATERAL_DER, INPUT);
+  pinMode(PIN_BATERIA, INPUT);
+
+  // Pines de control I2C XSHUT
+  pinMode(XSHUT_FRONTAL, OUTPUT);
+  pinMode(XSHUT_IZQ, OUTPUT);
+  pinMode(XSHUT_DER, OUTPUT);
+
+  // Inicialización de sensores de distancia
+  iniciarSensoresToF();
+
+  Serial.println(F("-> INICIO COMPLETO. ESPERA REGLAMENTARIA (5s)..."));
+  delay(5000); // Espera de inicio reglamentario
+}
+
+// =============================================================================
+// 4. BUCLE PRINCIPAL (LOOP)
+// =============================================================================
+void loop() {
+  // 1. Lectura global de todos los sensores
+  leerSensores();
+
+  // 2. Envío de datos a la consola (no bloqueante)
+  if (millis() - ultimoEnvioTelemetria >= INTERVALO_TELEMETRIA) {
+    enviarTelemetria();
+    ultimoEnvioTelemetria = millis();
+  }
+
+  // 3. PRIORIDAD MÁXIMA: EVITACIÓN DE BORDE (LÍNEA BLANCA)
+  if (fIzq && fDer) {
+    escapeFrontal();
+    return;
+  } else if (fIzq) {
+    escapeFrontalIzquierdo();
+    return;
+  } else if (fDer) {
+    escapeFrontalDerecho();
+    return;
+  } else if (lIzq) {
+    girarDerecha(VELOCIDAD_ESCAPE);
+    delay(250);
+    return;
+  } else if (lDer) {
+    girarIzquierda(VELOCIDAD_ESCAPE);
+    delay(250);
+    return;
+  }
+
+  // 4. BÚSQUEDA Y ATAQUE
+  bool enemigoFrente = (dFrontal > 0 && dFrontal < DISTANCIA_ATAQUE);
+  bool enemigoIzq    = (dIzq > 0 && dIzq < DISTANCIA_LATERAL);
+  bool enemigoDer    = (dDer > 0 && dDer < DISTANCIA_LATERAL);
+
+  if (enemigoFrente || enemigoIzq || enemigoDer) {
+    rutinaAtaque();
+  } else {
+    // Escaneo continuo si no detecta nada
+    girarDerecha(VELOCIDAD_BUSQUEDA);
+  }
+}
+
+// =============================================================================
+// 5. LECTURA Y TELEMETRÍA POR CONSOLA
+// =============================================================================
+void leerSensores() {
+  // Lectura de Borde
+  fIzq = (digitalRead(BORDE_FRONTAL_IZQ) == BLANCO);
+  fDer = (digitalRead(BORDE_FRONTAL_DER) == BLANCO);
+  lIzq = (digitalRead(BORDE_LATERAL_IZQ) == BLANCO);
+  lDer = (digitalRead(BORDE_LATERAL_DER) == BLANCO);
+
+  // Lectura de Distancia
+  dFrontal = tofFrontal.read();
+  dIzq     = tofIzquierdo.read();
+  dDer     = tofDerecho.read();
+
+  // Lectura y cálculo aproximado del voltaje de batería
+  int valorADC = analogRead(PIN_BATERIA);
+  voltajeBateria = valorADC * FACTOR_VOLTAJE;
+}
+
+void enviarTelemetria() {
+  Serial.print(F("[BAT]: "));
+  Serial.print(voltajeBateria, 2);
+  Serial.print(F("V | [ToF mm] F:"));
+  Serial.print(dFrontal);
+  Serial.print(F(" I:"));
+  Serial.print(dIzq);
+  Serial.print(F(" D:"));
+  Serial.print(dDer);
+  Serial.print(F(" | [BORDE] FI:"));
+  Serial.print(fIzq);
+  Serial.print(F(" FD:"));
+  Serial.print(fDer);
+  Serial.print(F(" LI:"));
+  Serial.print(lIzq);
+  Serial.print(F(" LD:"));
+  Serial.println(lDer);
+}
+
+// =============================================================================
+// 6. ESTRATEGIA DE ATAQUE DINÁMICO
+// =============================================================================
+void rutinaAtaque() {
+  bool eFrente = (dFrontal > 0 && dFrontal < DISTANCIA_ATAQUE);
+  bool eIzq    = (dIzq > 0 && dIzq < DISTANCIA_LATERAL);
+  bool eDer    = (dDer > 0 && dDer < DISTANCIA_LATERAL);
+
+  // Ataque Turbo a muy corta distancia o encerrado en esquina
+  if ((eFrente && dFrontal < DISTANCIA_TURBO) || (eFrente && eIzq && eDer)) {
+    avanzar(VELOCIDAD_TURBO);
+  } 
+  // Centrado perfecto
+  else if (eFrente && !eIzq && !eDer) {
+    avanzar(VELOCIDAD_ATAQUE);
+  } 
+  // Corrección dinámica a la izquierda
+  else if (eFrente && eIzq) {
+    motorIzquierdo(170);
+    motorDerecho(220);
+  } 
+  // Corrección dinámica a la derecha
+  else if (eFrente && eDer) {
+    motorIzquierdo(220);
+    motorDerecho(170);
+  } 
+  // Detección puramente lateral
+  else if (eIzq) {
+    girarIzquierda(VELOCIDAD_GIRO);
+  } else if (eDer) {
+    girarDerecha(VELOCIDAD_GIRO);
+  } 
+  // Pérdida de objetivo
+  else {
+    perderObjetivo();
+  }
+}
+
+void perderObjetivo() {
+  retroceder(150);
+  delay(150);
+  girarDerecha(170);
+  delay(250);
+}
+
+// =============================================================================
+// 7. MANIOBRAS DE ESCAPE DE BORDE
+// =============================================================================
+void escapeFrontal() {
+  retroceder(VELOCIDAD_ESCAPE);
+  delay(400);
+  girarDerecha(VELOCIDAD_ESCAPE);
+  delay(500);
+}
+
+void escapeFrontalIzquierdo() {
+  retroceder(VELOCIDAD_ESCAPE);
+  delay(300);
+  girarDerecha(VELOCIDAD_ESCAPE);
+  delay(350);
+}
+
+void escapeFrontalDerecho() {
+  retroceder(VELOCIDAD_ESCAPE);
+  delay(300);
+  girarIzquierda(VELOCIDAD_ESCAPE);
+  delay(350);
+}
+
+// =============================================================================
+// 8. INICIALIZACIÓN DE SENSORES TOF (I2C)
+// =============================================================================
+void iniciarSensoresToF() {
+  digitalWrite(XSHUT_FRONTAL, LOW);
+  digitalWrite(XSHUT_IZQ, LOW);
+  digitalWrite(XSHUT_DER, LOW);
+  delay(10);
+
+  digitalWrite(XSHUT_FRONTAL, HIGH);
+  delay(10);
+  tofFrontal.setTimeout(50);
+  tofFrontal.init();
+  tofFrontal.setAddress(0x30);
+
+  digitalWrite(XSHUT_IZQ, HIGH);
+  delay(10);
+  tofIzquierdo.setTimeout(50);
+  tofIzquierdo.init();
+  tofIzquierdo.setAddress(0x31);
+
+  digitalWrite(XSHUT_DER, HIGH);
+  delay(10);
+  tofDerecho.setTimeout(50);
+  tofDerecho.init();
+  tofDerecho.setAddress(0x32);
+
+  tofFrontal.startContinuous(50);
+  tofIzquierdo.startContinuous(50);
+  tofDerecho.startContinuous(50);
+}
+
+// =============================================================================
+// 9. CONTROL DE MOTORES
+// =============================================================================
+void avanzar(int vel) {
+  motorIzquierdo(vel);
+  motorDerecho(vel);
+}
+
+void retroceder(int vel) {
+  motorIzquierdo(-vel);
+  motorDerecho(-vel);
+}
+
+void girarIzquierda(int vel) {
+  motorIzquierdo(-vel);
+  motorDerecho(vel);
+}
+
+void girarDerecha(int vel) {
+  motorIzquierdo(vel);
+  motorDerecho(-vel);
+}
+
+void detener() {
+  motorIzquierdo(0);
+  motorDerecho(0);
+}
+
+void motorIzquierdo(int vel) {
+  if (vel > 0) {
+    digitalWrite(AIN1, HIGH);
+    digitalWrite(AIN2, LOW);
+    analogWrite(PWMA, vel);
+  } else if (vel < 0) {
+    digitalWrite(AIN1, LOW);
+    digitalWrite(AIN2, HIGH);
+    analogWrite(PWMA, -vel);
+  } else {
+    digitalWrite(AIN1, LOW);
+    digitalWrite(AIN2, LOW);
+    analogWrite(PWMA, 0);
+  }
+}
+
+void motorDerecho(int vel) {
+  if (vel > 0) {
+    digitalWrite(BIN1, HIGH);
+    digitalWrite(BIN2, LOW);
+    analogWrite(PWMB, vel);
+  } else if (vel < 0) {
+    digitalWrite(BIN1, LOW);
+    digitalWrite(BIN2, HIGH);
+    analogWrite(PWMB, -vel);
+  } else {
+    digitalWrite(BIN1, LOW);
+    digitalWrite(BIN2, LOW);
+    analogWrite(PWMB, 0);
+  }
+}
